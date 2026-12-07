@@ -1179,6 +1179,71 @@
       background: var(--accent-ink);
     }
 
+    .ntfy-config {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 12px;
+      border-radius: var(--radius-md);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      transition: opacity var(--transition-fast);
+    }
+
+    .ntfy-config.is-disabled {
+      opacity: 0.65;
+    }
+
+    .ntfy-config label {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+
+    .ntfy-input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .ntfy-input-row input[type="text"] {
+      flex: 1;
+      min-width: 0;
+      min-height: 38px;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 1rem;
+    }
+
+    .ntfy-input-row input[type="text"]:focus {
+      border-color: var(--accent);
+      outline: none;
+    }
+
+    .ntfy-input-row input[type="text"]::placeholder {
+      color: var(--text-subtle);
+      font-size: 0.875rem;
+    }
+
+    .ntfy-input-row .btn-ghost-sm {
+      min-height: 38px;
+      padding: 6px 12px;
+      flex-shrink: 0;
+    }
+
+    .ntfy-input-row .btn-ghost-sm:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .ntfy-hint {
+      font-size: 0.72rem;
+      line-height: 1.45;
+      color: var(--text-subtle);
+    }
+
     .modal-footer {
       display: flex;
       align-items: center;
@@ -1565,6 +1630,35 @@
             <button id="toggle-notify" class="switch" type="button" role="switch" aria-checked="false" aria-label="瀏覽器桌面通知"></button>
           </div>
         </div>
+
+        <div class="toggle-row">
+          <div class="toggle-text">
+            <span>iOS 鎖定畫面推播（ntfy.sh）</span>
+            <small id="ntfy-note">透過 ntfy.sh 預約推播，鎖定螢幕也能收到提醒</small>
+          </div>
+          <div class="toggle-right">
+            <button id="toggle-ntfy" class="switch" type="button" role="switch" aria-checked="false" aria-label="iOS 鎖定畫面推播"></button>
+          </div>
+        </div>
+
+        <div id="ntfy-config" class="ntfy-config is-disabled">
+          <label for="set-ntfy-topic">ntfy 主題名稱（僅儲存於本機）</label>
+          <div class="ntfy-input-row">
+            <input
+              id="set-ntfy-topic"
+              type="text"
+              inputmode="url"
+              autocomplete="off"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
+              maxlength="64"
+              placeholder="例如：pomodoro-my-topic-9x2k"
+            />
+            <button id="btn-test-ntfy" class="btn-ghost-sm" type="button">測試推播</button>
+          </div>
+          <small class="ntfy-hint">在 iPhone 安裝 ntfy App 並訂閱相同主題即可接收。請使用不易猜測的名稱（僅限英數、-、_）。剩餘時間少於 10 秒將改於倒數結束時即時發送。</small>
+        </div>
       </div>
 
       <div class="modal-footer">
@@ -1592,6 +1686,10 @@
       const DEFAULT_TITLE = '蕃茄鐘 — 專注計時與待辦清單';
       const RING_RADIUS = 106;
       const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+      const NTFY_ENDPOINT = 'https://ntfy.sh';
+      const NTFY_MIN_DELAY_SEC = 10;
+      const NTFY_MAX_DELAY_SEC = 3 * 24 * 60 * 60;
+      const NTFY_TOPIC_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 
       const DEFAULT_SETTINGS = {
         focusMin: 25,
@@ -1600,7 +1698,9 @@
         longBreakInterval: 4,
         soundEnabled: true,
         autoStart: false,
-        notificationsEnabled: false
+        notificationsEnabled: false,
+        ntfyEnabled: false,
+        ntfyTopic: ''
       };
 
       const MODE_LABELS = {
@@ -1631,6 +1731,8 @@
       let toastTimeout = null;
       let audioCtx = null;
       let audioUnlocked = false;
+      let activeNtfySchedule = null;
+      let ntfyPendingFallback = false;
 
       // DOM elements
       const $ = (id) => document.getElementById(id);
@@ -1679,6 +1781,11 @@
         toggleAuto: $('toggle-auto'),
         toggleNotify: $('toggle-notify'),
         notifyNote: $('notify-note'),
+        toggleNtfy: $('toggle-ntfy'),
+        ntfyNote: $('ntfy-note'),
+        ntfyConfig: $('ntfy-config'),
+        setNtfyTopic: $('set-ntfy-topic'),
+        btnTestNtfy: $('btn-test-ntfy'),
         btnTestSound: $('btn-test-sound'),
         toast: $('toast'),
         toastMessage: $('toast-message')
@@ -1773,6 +1880,7 @@
           const saved = JSON.parse(raw);
           if (saved && typeof saved === 'object') {
             if (saved.settings && typeof saved.settings === 'object') {
+              const savedTopic = sanitizeNtfyTopic(saved.settings.ntfyTopic);
               state.settings = {
                 focusMin: clampInt(saved.settings.focusMin, 1, 90, DEFAULT_SETTINGS.focusMin),
                 shortMin: clampInt(saved.settings.shortMin, 1, 30, DEFAULT_SETTINGS.shortMin),
@@ -1780,7 +1888,9 @@
                 longBreakInterval: clampInt(saved.settings.longBreakInterval, 2, 8, DEFAULT_SETTINGS.longBreakInterval),
                 soundEnabled: typeof saved.settings.soundEnabled === 'boolean' ? saved.settings.soundEnabled : DEFAULT_SETTINGS.soundEnabled,
                 autoStart: typeof saved.settings.autoStart === 'boolean' ? saved.settings.autoStart : DEFAULT_SETTINGS.autoStart,
-                notificationsEnabled: typeof saved.settings.notificationsEnabled === 'boolean' ? saved.settings.notificationsEnabled : DEFAULT_SETTINGS.notificationsEnabled
+                notificationsEnabled: typeof saved.settings.notificationsEnabled === 'boolean' ? saved.settings.notificationsEnabled : DEFAULT_SETTINGS.notificationsEnabled,
+                ntfyEnabled: typeof saved.settings.ntfyEnabled === 'boolean' ? saved.settings.ntfyEnabled : DEFAULT_SETTINGS.ntfyEnabled,
+                ntfyTopic: isValidNtfyTopic(savedTopic) ? savedTopic : DEFAULT_SETTINGS.ntfyTopic
               };
             }
             if (Array.isArray(saved.tasks)) {
@@ -1932,6 +2042,182 @@
         }
       }
 
+      // ntfy.sh Scheduled Push Notifications (Method 2 for iOS Lock Screen)
+      function sanitizeNtfyTopic(raw) {
+        if (typeof raw !== 'string') return '';
+        let topic = raw.trim();
+        topic = topic.replace(/^https?:\/\/ntfy\.sh\//i, '');
+        topic = topic.replace(/^ntfy\.sh\//i, '');
+        topic = topic.replace(/^\/+|\/+$/g, '');
+        return topic;
+      }
+
+      function isValidNtfyTopic(topic) {
+        return NTFY_TOPIC_REGEX.test(topic);
+      }
+
+      function getActiveTaskPrefix() {
+        if (!state.activeTaskId) return '';
+        const task = state.tasks.find((t) => t.id === state.activeTaskId && !t.done);
+        return task ? `「${task.title}」` : '';
+      }
+
+      function getPhaseCompletionNotification(mode) {
+        if (mode === 'focus') {
+          const willBeLong = state.cycleDone + 1 >= state.settings.longBreakInterval;
+          const taskPrefix = getActiveTaskPrefix();
+          return {
+            title: '專注完成',
+            message: willBeLong
+              ? `${taskPrefix}已完成一整個循環，開始長休息吧。`
+              : `${taskPrefix}時間到，先進行短休息放鬆一下。`,
+            tags: ['tomato']
+          };
+        }
+        return {
+          title: '休息結束',
+          message: '準備回到專注狀態。',
+          tags: ['alarm_clock']
+        };
+      }
+
+      async function postNtfyJson(payload) {
+        const res = await fetch(NTFY_ENDPOINT, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        try {
+          return await res.json();
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function cancelScheduledNtfy() {
+        ntfyPendingFallback = false;
+        const current = activeNtfySchedule;
+        activeNtfySchedule = null;
+        if (!current) return;
+        current.canceled = true;
+
+        const sendDelete = (topic, sequenceId) => {
+          fetch(`${NTFY_ENDPOINT}/${encodeURIComponent(topic)}/${encodeURIComponent(sequenceId)}`, {
+            method: 'DELETE',
+            keepalive: true
+          }).catch(() => {
+            // Ignore cancel errors
+          });
+        };
+
+        if (current.promise) {
+          current.promise
+            .then((ok) => {
+              if (ok) sendDelete(current.topic, current.sequenceId);
+            })
+            .catch(() => {});
+        } else {
+          sendDelete(current.topic, current.sequenceId);
+        }
+      }
+
+      function scheduleNtfyNotification(remainingMs, mode) {
+        cancelScheduledNtfy();
+        if (!state.settings.ntfyEnabled) return;
+        const topic = sanitizeNtfyTopic(state.settings.ntfyTopic);
+        if (!isValidNtfyTopic(topic)) return;
+
+        const delaySec = Math.floor(remainingMs / 1000);
+        // ntfy.sh requires scheduled delay >= 10s; fall back to immediate push on completion
+        if (delaySec < NTFY_MIN_DELAY_SEC) {
+          ntfyPendingFallback = true;
+          return;
+        }
+
+        const clampedDelaySec = Math.min(NTFY_MAX_DELAY_SEC, delaySec);
+        const { title, message, tags } = getPhaseCompletionNotification(mode);
+        const sequenceId = `pomo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+        const payload = {
+          topic,
+          title,
+          message,
+          tags,
+          priority: 4,
+          delay: `${clampedDelaySec}s`,
+          sequence_id: sequenceId
+        };
+
+        const scheduleEntry = {
+          topic,
+          sequenceId,
+          canceled: false,
+          promise: null
+        };
+
+        scheduleEntry.promise = postNtfyJson(payload)
+          .then(() => true)
+          .catch(() => {
+            if (!scheduleEntry.canceled && activeNtfySchedule === scheduleEntry) {
+              activeNtfySchedule = null;
+              ntfyPendingFallback = true;
+            }
+            return false;
+          });
+
+        activeNtfySchedule = scheduleEntry;
+      }
+
+      function sendImmediateNtfyNotification(title, message, tags = ['tomato']) {
+        if (!state.settings.ntfyEnabled) return;
+        const topic = sanitizeNtfyTopic(state.settings.ntfyTopic);
+        if (!isValidNtfyTopic(topic)) return;
+        postNtfyJson({
+          topic,
+          title,
+          message,
+          tags,
+          priority: 4
+        }).catch(() => {
+          // Ignore network errors on fallback push
+        });
+      }
+
+      async function sendTestNtfyNotification() {
+        const topic = sanitizeNtfyTopic(els.setNtfyTopic.value);
+        els.setNtfyTopic.value = topic;
+        if (!isValidNtfyTopic(topic)) {
+          showToast('請先輸入有效的 ntfy 主題名稱（僅限英數、-、_）');
+          els.setNtfyTopic.focus();
+          return;
+        }
+
+        const originalText = els.btnTestNtfy.textContent;
+        els.btnTestNtfy.disabled = true;
+        els.btnTestNtfy.textContent = '發送中…';
+
+        try {
+          await postNtfyJson({
+            topic,
+            title: '蕃茄鐘測試推播',
+            message: '設定成功！倒數結束時將會透過 ntfy 推送提醒到你的裝置。',
+            tags: ['tomato', 'white_check_mark'],
+            priority: 4
+          });
+          showToast('已發送測試推播，請檢查手機通知');
+        } catch (err) {
+          showToast(`測試推播失敗（${err.message || '網路錯誤'}），請檢查網路或主題名稱`);
+        } finally {
+          els.btnTestNtfy.disabled = false;
+          els.btnTestNtfy.textContent = originalText;
+        }
+      }
+
       // Timer Engine
       function startTimer() {
         if (state.running) return;
@@ -1942,6 +2228,8 @@
         state.running = true;
         state.hasStarted = true;
         state.endTimestamp = Date.now() + state.remainingMs;
+
+        scheduleNtfyNotification(state.remainingMs, state.mode);
 
         clearInterval(timerInterval);
         timerInterval = setInterval(tickTimer, 200);
@@ -1955,6 +2243,7 @@
         state.endTimestamp = null;
         clearInterval(timerInterval);
         timerInterval = null;
+        cancelScheduledNtfy();
         renderTimer();
       }
 
@@ -1973,6 +2262,7 @@
         state.hasStarted = false;
         state.endTimestamp = null;
         state.remainingMs = getModeDurationMs(state.mode);
+        cancelScheduledNtfy();
         renderTimer();
       }
 
@@ -1984,6 +2274,7 @@
         state.endTimestamp = null;
         state.mode = newMode;
         state.remainingMs = getModeDurationMs(newMode);
+        cancelScheduledNtfy();
         renderAll();
         if (autoStart) {
           startTimer();
@@ -2008,6 +2299,15 @@
         state.hasStarted = false;
         state.endTimestamp = null;
 
+        let shouldSendFallbackNtfy = false;
+        if (skipped) {
+          cancelScheduledNtfy();
+        } else {
+          shouldSendFallbackNtfy = ntfyPendingFallback;
+          ntfyPendingFallback = false;
+          activeNtfySchedule = null;
+        }
+
         const finishedMode = state.mode;
         let nextMode = 'focus';
 
@@ -2016,6 +2316,7 @@
             ensureTodayFresh();
             state.today.count += 1;
 
+            const taskPrefix = getActiveTaskPrefix();
             if (state.activeTaskId) {
               const task = state.tasks.find((t) => t.id === state.activeTaskId);
               if (task && !task.done) {
@@ -2030,10 +2331,16 @@
               nextMode = 'long';
               showToast('專注完成！辛苦了，進入長休息時間');
               sendDesktopNotification('專注完成', '已完成一整個循環，開始長休息吧。');
+              if (shouldSendFallbackNtfy) {
+                sendImmediateNtfyNotification('專注完成', `${taskPrefix}已完成一整個循環，開始長休息吧。`, ['tomato']);
+              }
             } else {
               nextMode = 'short';
               showToast('專注完成！起身休息一下吧');
               sendDesktopNotification('專注完成', '時間到，先進行短休息放鬆一下。');
+              if (shouldSendFallbackNtfy) {
+                sendImmediateNtfyNotification('專注完成', `${taskPrefix}時間到，先進行短休息放鬆一下。`, ['tomato']);
+              }
             }
             playChime('focus');
             saveState();
@@ -2046,6 +2353,9 @@
           if (!skipped) {
             showToast('休息結束，準備開始下一輪專注');
             sendDesktopNotification('休息結束', '準備回到專注狀態。');
+            if (shouldSendFallbackNtfy) {
+              sendImmediateNtfyNotification('休息結束', '準備回到專注狀態。', ['alarm_clock']);
+            }
             playChime('break');
           }
         }
@@ -2378,6 +2688,13 @@
       // Settings Modal
       let draftSettings = { ...DEFAULT_SETTINGS };
 
+      function updateNtfyConfigUI() {
+        const enabled = els.toggleNtfy.getAttribute('aria-checked') === 'true';
+        if (els.ntfyConfig) {
+          els.ntfyConfig.classList.toggle('is-disabled', !enabled);
+        }
+      }
+
       function syncModalInputs(source) {
         els.setFocus.value = source.focusMin;
         els.setShort.value = source.shortMin;
@@ -2386,7 +2703,10 @@
         els.toggleSound.setAttribute('aria-checked', String(source.soundEnabled));
         els.toggleAuto.setAttribute('aria-checked', String(source.autoStart));
         els.toggleNotify.setAttribute('aria-checked', String(source.notificationsEnabled));
+        els.toggleNtfy.setAttribute('aria-checked', String(Boolean(source.ntfyEnabled)));
+        els.setNtfyTopic.value = source.ntfyTopic || '';
         updateNotifyNote();
+        updateNtfyConfigUI();
       }
 
       function updateNotifyNote() {
@@ -2418,11 +2738,29 @@
       }
 
       function saveSettingsFromModal() {
+        const ntfyEnabled = els.toggleNtfy.getAttribute('aria-checked') === 'true';
+        const rawTopic = els.setNtfyTopic.value;
+        const ntfyTopic = sanitizeNtfyTopic(rawTopic);
+        els.setNtfyTopic.value = ntfyTopic;
+
+        if (ntfyEnabled && !isValidNtfyTopic(ntfyTopic)) {
+          showToast('開啟 ntfy 推播前，請先輸入有效的主題名稱（僅限英數、-、_）');
+          els.setNtfyTopic.focus();
+          return;
+        }
+        if (!ntfyEnabled && rawTopic.trim() && !isValidNtfyTopic(ntfyTopic)) {
+          showToast('ntfy 主題名稱格式無效（僅限英數、-、_，最多 64 字元）');
+          els.setNtfyTopic.focus();
+          return;
+        }
+
         const prevDurations = {
           focus: state.settings.focusMin,
           short: state.settings.shortMin,
           long: state.settings.longMin
         };
+        const prevNtfyEnabled = state.settings.ntfyEnabled;
+        const prevNtfyTopic = state.settings.ntfyTopic;
 
         state.settings = {
           focusMin: clampInt(els.setFocus.value, 1, 90, DEFAULT_SETTINGS.focusMin),
@@ -2431,7 +2769,9 @@
           longBreakInterval: clampInt(els.setIntervalInput.value, 2, 8, DEFAULT_SETTINGS.longBreakInterval),
           soundEnabled: els.toggleSound.getAttribute('aria-checked') === 'true',
           autoStart: els.toggleAuto.getAttribute('aria-checked') === 'true',
-          notificationsEnabled: els.toggleNotify.getAttribute('aria-checked') === 'true'
+          notificationsEnabled: els.toggleNotify.getAttribute('aria-checked') === 'true',
+          ntfyEnabled,
+          ntfyTopic
         };
 
         if (state.cycleDone >= state.settings.longBreakInterval) {
@@ -2445,6 +2785,17 @@
 
         if (!state.running && !state.hasStarted && currentDurationChanged) {
           state.remainingMs = getModeDurationMs(state.mode);
+        }
+
+        if (
+          state.running &&
+          (prevNtfyEnabled !== state.settings.ntfyEnabled || prevNtfyTopic !== state.settings.ntfyTopic)
+        ) {
+          if (state.settings.ntfyEnabled) {
+            scheduleNtfyNotification(Math.max(0, state.endTimestamp - Date.now()), state.mode);
+          } else {
+            cancelScheduledNtfy();
+          }
         }
 
         saveState();
@@ -2591,6 +2942,17 @@
         els.btnTestSound.addEventListener('click', () => {
           playChime('focus', true);
         });
+
+        els.toggleNtfy.addEventListener('click', () => {
+          const next = els.toggleNtfy.getAttribute('aria-checked') !== 'true';
+          els.toggleNtfy.setAttribute('aria-checked', String(next));
+          updateNtfyConfigUI();
+          if (next && !els.setNtfyTopic.value.trim()) {
+            els.setNtfyTopic.focus();
+          }
+        });
+
+        els.btnTestNtfy.addEventListener('click', sendTestNtfyNotification);
 
         // Visibility sync (prevent background timer drift & rollover day)
         document.addEventListener('visibilitychange', () => {
